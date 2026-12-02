@@ -3,19 +3,22 @@ use esp_idf_hal::delay::{BLOCK, FreeRtos, TickType};
 use esp_idf_hal::gpio::*;
 use esp_idf_hal::i2c::*;
 use esp_idf_hal::peripherals::Peripherals;
+use esp_idf_hal::rmt::{
+    PinState, Pulse, RmtChannel, Symbol, TxChannelDriver,
+    config::{TransmitConfig, TxChannelConfig},
+    encoder::{BytesEncoder, BytesEncoderConfig},
+};
 use esp_idf_hal::task::notification::Notification;
 use esp_idf_hal::units::*;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
 use esp32_nimble::{BLEAdvertisementData, BLEDevice, BLEHIDDevice, enums::*};
-use smart_leds::{RGB8, SmartLedsWrite};
 use std::cell::RefCell;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use ws2812_esp32_rmt_driver::Ws2812Esp32Rmt;
 
 use embedded_graphics::{
     mono_font::{
@@ -152,8 +155,73 @@ fn pairing_heartbeat_level(elapsed_ms: u128) -> u8 {
     level as u8
 }
 
-fn set_rgb_led(led: &mut Ws2812Esp32Rmt<'_>, color: RGB8) {
-    let _ = led.write(std::iter::once(color));
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Rgb {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+impl Rgb {
+    const OFF: Self = Self { r: 0, g: 0, b: 0 };
+    const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+}
+
+/// Minimal single-pixel WS2812 RMT driver that disables the RMT TX channel
+/// immediately after each transfer so ESP-IDF releases its `ESP_PM_CPU_FREQ_MAX`
+/// lock and automatic light sleep / DFS can engage.
+struct RgbLed<'d> {
+    tx: TxChannelDriver<'d>,
+    encoder: BytesEncoder,
+}
+
+impl<'d> RgbLed<'d> {
+    fn new(pin: impl OutputPin + 'd) -> Result<Self> {
+        let pin_num = pin.pin();
+        let resolution: Hertz = 10u32.MHz().into();
+        let tx_config = TxChannelConfig {
+            resolution,
+            ..Default::default()
+        };
+        let tx = TxChannelDriver::new(pin, &tx_config)?;
+
+        // Keep WS2812 DIN pulled low when CONFIG_PM_SLP_DISABLE_GPIO disables
+        // digital output drivers during light sleep.
+        unsafe {
+            esp_idf_sys::gpio_set_pull_mode(
+                pin_num as _,
+                esp_idf_sys::gpio_pull_mode_t_GPIO_PULLDOWN_ONLY,
+            );
+        }
+
+        let encoder = BytesEncoder::with_config(&BytesEncoderConfig {
+            bit0: Symbol::new(
+                Pulse::new_with_duration(resolution, PinState::High, Duration::from_nanos(400))?,
+                Pulse::new_with_duration(resolution, PinState::Low, Duration::from_nanos(850))?,
+            ),
+            bit1: Symbol::new(
+                Pulse::new_with_duration(resolution, PinState::High, Duration::from_nanos(800))?,
+                Pulse::new_with_duration(resolution, PinState::Low, Duration::from_nanos(450))?,
+            ),
+            msb_first: true,
+            ..Default::default()
+        })?;
+
+        Ok(Self { tx, encoder })
+    }
+
+    fn set(&mut self, color: Rgb) {
+        // WS2812 expects GRB byte order.
+        let grb = [color.g, color.r, color.b];
+        let _ = self
+            .tx
+            .send_and_wait(&mut self.encoder, &grb, &TransmitConfig::default());
+        if self.tx.is_enabled() {
+            let _ = self.tx.disable();
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -386,8 +454,8 @@ fn main() -> Result<()> {
     }
 
     // Onboard WS2812 RGB LED (ESP32-H2 SuperMini -> GPIO8)
-    let mut rgb_led = Ws2812Esp32Rmt::new(peripherals.pins.gpio8)?;
-    set_rgb_led(&mut rgb_led, RGB8::new(0, 0, 0));
+    let mut rgb_led = RgbLed::new(peripherals.pins.gpio8)?;
+    rgb_led.set(Rgb::OFF);
 
     // BLE Setup BEFORE OLED so advertising starts immediately on deep-sleep wakeup
     // and RF calibration inrush does not overlap with OLED charge-pump startup.
@@ -589,7 +657,7 @@ fn main() -> Result<()> {
     let mut connect_time: Option<Instant> = None; // time of last BLE connection
     let mut prev_any_key = false;
     let mut key_flash_until: Option<Instant> = None;
-    let mut last_led_color = RGB8::new(0, 0, 0);
+    let mut last_led_color = Rgb::OFF;
 
     loop {
         let now = Instant::now();
@@ -631,20 +699,20 @@ fn main() -> Result<()> {
         // Status LED: key flash > pairing heartbeat > off
         let led_color = if key_flash_until.is_some_and(|until| now < until) {
             let w = config::LED_KEY_WHITE;
-            RGB8::new(w, w, w)
+            Rgb::new(w, w, w)
         } else {
             key_flash_until = None;
             if state == MachineState::Pairing {
                 let level = pairing_heartbeat_level(now.duration_since(blink_timer).as_millis());
-                RGB8::new(0, 0, level)
+                Rgb::new(0, 0, level)
             } else {
-                RGB8::new(0, 0, 0)
+                Rgb::OFF
             }
         };
         // Heartbeat needs frequent writes; otherwise only update on change.
         let force_led_update = state == MachineState::Pairing && key_flash_until.is_none();
         if force_led_update || led_color != last_led_color {
-            set_rgb_led(&mut rgb_led, led_color);
+            rgb_led.set(led_color);
             last_led_color = led_color;
         }
 
@@ -671,7 +739,7 @@ fn main() -> Result<()> {
         {
             println!("No activity for 5m while Idle. Entering deep sleep...");
             let _ = advertising.lock().stop();
-            set_rgb_led(&mut rgb_led, RGB8::new(0, 0, 0));
+            rgb_led.set(Rgb::OFF);
             oled_power_off(&i2c_shared);
             FreeRtos::delay_ms(20);
 
