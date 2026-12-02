@@ -1,6 +1,6 @@
 [package]
 name = "rusty-balcon"
-version = "0.3.2"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.88"
 

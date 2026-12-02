@@ -28,10 +28,12 @@
 - **OLED Status Display**: Shows current device state on a 128x64 OLED screen with real-time key press visualization and dynamic Key 2 label (`MIC` / `ESC`).
 - **Key 2 Mode Switching (Voice ↔ ESC)**: Hold **Key 1 (Globe) + Key 2** simultaneously for 5 seconds to toggle Key 2 function between **Voice Command (`MIC`)** and **Escape key (`ESC`)**. The selected mode is persisted to NVS (Non-Volatile Storage) across reboots and deep sleep.
 - **Power Management**:
-  - Display blanks after **30 seconds** of inactivity.
-  - While **Connected**, stays awake (display off only) so keys remain instantly responsive.
-  - Enters Deep Sleep after **30 minutes** of inactivity **only when Idle** (disconnected). Wakes on button press (GPIO13, GPIO11, or GPIO12 via EXT1).
-- **Wakeup Key Replay**: The button press that wakes the device from deep sleep is remembered and automatically replayed 500ms after BLE reconnects (respecting the current Key 2 mode), so the keypress is never lost.
+  - **Dynamic Frequency Scaling & Automatic Light Sleep**: Scales CPU frequency (32–96 MHz) and enters automatic light sleep (with BLE modem sleep) between key events and connection intervals.
+  - **Display Auto-Off**: Powers down the SH1106 OLED and its internal DC-DC charge pump after **15 seconds** of inactivity.
+  - **Connected Mode**: Stays connected in automatic light sleep (display off) so keys respond immediately via GPIO interrupts.
+  - **Deep Sleep**: Enters Deep Sleep after **5 minutes** of inactivity **only when Idle** (disconnected). Wakes on button press (GPIO13, GPIO11, or GPIO12 via EXT1) with fast-boot splash skip and immediate BLE advertising.
+  - **Low-Battery Brownout Protection**: Detects brownout / power-glitch resets via an RTC-retained counter and immediately enters deep-sleep hibernation with the OLED powered off to prevent battery-draining boot loops.
+- **Wakeup Key Replay**: The button press that wakes the device from deep sleep is remembered and automatically replayed as soon as BLE authentication completes (80ms–400ms), so the keypress is never lost.
 - **Pairing Mode**: Hold **Globe + Enter** simultaneously for 5 seconds to clear all bonds and enter pairing mode. OLED shows `>> PAIRING <<` while advertising for a new host.
 
 ## Device States

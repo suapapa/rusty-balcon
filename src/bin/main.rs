@@ -1,13 +1,18 @@
 use anyhow::Result;
-use esp_idf_hal::delay::FreeRtos;
+use esp_idf_hal::delay::{BLOCK, FreeRtos, TickType};
 use esp_idf_hal::gpio::*;
 use esp_idf_hal::i2c::*;
 use esp_idf_hal::peripherals::Peripherals;
+use esp_idf_hal::task::notification::Notification;
 use esp_idf_hal::units::*;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
 use esp32_nimble::{BLEAdvertisementData, BLEDevice, BLEHIDDevice, NimbleProperties, enums::*};
 use smart_leds::{RGB8, SmartLedsWrite};
+use std::cell::RefCell;
+use std::num::NonZeroU32;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ws2812_esp32_rmt_driver::Ws2812Esp32Rmt;
@@ -22,22 +27,104 @@ use embedded_graphics::{
     primitives::{Line, PrimitiveStyle, Rectangle},
     text::{Alignment, Text},
 };
-use sh1106::Builder;
+use sh1106::displayrotation::DisplayRotation;
+use sh1106::displaysize::DisplaySize;
+use sh1106::interface::DisplayInterface;
+use sh1106::mode::displaymode::DisplayModeTrait;
 use sh1106::prelude::GraphicsMode;
+use sh1106::properties::DisplayProperties;
 
 mod config {
     use std::time::Duration;
-    // Deep sleep only when Idle (not Connected). Keep BLE alive longer so keys respond immediately.
-    pub const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(1800); // 30 minutes
-    pub const DISPLAY_TIMEOUT: Duration = Duration::from_secs(30); // 30 seconds
+    // ESP32-H2 EXT1 wakeup GPIOs are RTC IOs 7-14.
+    pub const KEY1_GPIO: u32 = 13;
+    pub const KEY2_GPIO: u32 = 11;
+    pub const KEY3_GPIO: u32 = 12;
+    pub const OLED_I2C_ADDR: u8 = 0x3C;
+
+    // Deep sleep only when Idle (not Connected). Keep BLE alive in automatic light sleep.
+    pub const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes
+    pub const DISPLAY_TIMEOUT: Duration = Duration::from_secs(15); // 15 seconds
     pub const PAIRING_HOLD_DURATION: Duration = Duration::from_secs(5);
     pub const MODE_HOLD_DURATION: Duration = Duration::from_secs(5);
     pub const KEY_FLASH_DURATION: Duration = Duration::from_millis(80);
+    pub const SPLASH_DURATION_MS: u32 = 600;
+
+    // BLE advertising & wakeup replay tuning
+    pub const FAST_ADV_DURATION: Duration = Duration::from_secs(30);
+    pub const ADV_FAST_MIN: u16 = 32; // 20ms (0.625ms units)
+    pub const ADV_FAST_MAX: u16 = 48; // 30ms
+    pub const ADV_SLOW_MIN: u16 = 244; // 152.5ms (Apple guideline)
+    pub const ADV_SLOW_MAX: u16 = 338; // 211.25ms
+    pub const WAKEUP_REPLAY_AUTH_DELAY: Duration = Duration::from_millis(80);
+    pub const WAKEUP_REPLAY_FALLBACK_DELAY: Duration = Duration::from_millis(400);
+
     pub const KEY_ENTER: u8 = 0x28; // Enter / Return
     pub const KEY_ESC: u8 = 0x29; // Escape
     // Keep onboard WS2812 dim — full white is a noticeable battery drain.
     pub const LED_KEY_WHITE: u8 = 48;
     pub const LED_PAIRING_BLUE: u8 = 40;
+}
+
+/// Consecutive brownout/power-glitch resets stored in RTC slow memory across deep sleep.
+#[unsafe(link_section = ".rtc.data")]
+static BROWNOUT_STREAK: AtomicU32 = AtomicU32::new(0);
+
+/// Shared I2C display interface allowing direct hardware power-off/on commands
+/// alongside `sh1106::GraphicsMode`.
+struct SharedI2cInterface<'a> {
+    i2c: Rc<RefCell<I2cDriver<'a>>>,
+    addr: u8,
+}
+
+impl DisplayInterface for SharedI2cInterface<'_> {
+    type Error = esp_idf_hal::sys::EspError;
+
+    fn init(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn send_commands(&mut self, cmds: &[u8]) -> Result<(), Self::Error> {
+        let mut writebuf = [0u8; 8];
+        writebuf[1..=cmds.len()].copy_from_slice(cmds);
+        let timeout = TickType::new_millis(100).ticks();
+        self.i2c
+            .borrow_mut()
+            .write(self.addr, &writebuf[..=cmds.len()], timeout)
+    }
+
+    fn send_data(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
+        const CHUNKLEN: usize = 128;
+        const BUFLEN: usize = CHUNKLEN + 1;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let timeout = TickType::new_millis(100).ticks();
+        let mut writebuf = [0u8; BUFLEN];
+        writebuf[0] = 0x40;
+        let mut i2c = self.i2c.borrow_mut();
+        for chunk in buf.chunks(CHUNKLEN) {
+            writebuf[1..=chunk.len()].copy_from_slice(chunk);
+            i2c.write(self.addr, &writebuf[..=chunk.len()], timeout)?;
+        }
+        Ok(())
+    }
+}
+
+fn oled_power_off(i2c: &Rc<RefCell<I2cDriver<'_>>>) {
+    let timeout = TickType::new_millis(100).ticks();
+    let mut bus = i2c.borrow_mut();
+    // 0xAE: Display OFF, 0xAD 0x8A: DC-DC charge pump OFF (< 10 uA)
+    let _ = bus.write(config::OLED_I2C_ADDR, &[0x00, 0xAE], timeout);
+    let _ = bus.write(config::OLED_I2C_ADDR, &[0x00, 0xAD, 0x8A], timeout);
+}
+
+fn oled_power_on(i2c: &Rc<RefCell<I2cDriver<'_>>>) {
+    let timeout = TickType::new_millis(100).ticks();
+    let mut bus = i2c.borrow_mut();
+    // 0xAD 0x8B: DC-DC charge pump ON, 0xAF: Display ON
+    let _ = bus.write(config::OLED_I2C_ADDR, &[0x00, 0xAD, 0x8B], timeout);
+    let _ = bus.write(config::OLED_I2C_ADDR, &[0x00, 0xAF], timeout);
 }
 
 /// Blue heartbeat envelope: double-beat then rest, period 1.2s.
@@ -152,6 +239,51 @@ enum MachineState {
 
 fn main() -> Result<()> {
     esp_idf_sys::link_patches();
+
+    let reset_reason = unsafe { esp_idf_sys::esp_reset_reason() };
+    if reset_reason == esp_idf_sys::esp_reset_reason_t_ESP_RST_BROWNOUT
+        || reset_reason == esp_idf_sys::esp_reset_reason_t_ESP_RST_PWR_GLITCH
+    {
+        // Enter deep-sleep hibernation immediately before BLE/OLED inrush can
+        // trigger another brownout reset loop.
+        let streak = BROWNOUT_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
+        if streak == 1
+            && let Ok(peripherals) = Peripherals::take()
+        {
+            let i2c_config = I2cConfig::new().baudrate(400u32.kHz().into());
+            if let Ok(i2c_driver) = I2cDriver::new(
+                peripherals.i2c0,
+                peripherals.pins.gpio4,
+                peripherals.pins.gpio5,
+                &i2c_config,
+            ) {
+                let i2c_shared = Rc::new(RefCell::new(i2c_driver));
+                oled_power_off(&i2c_shared);
+            }
+        }
+        unsafe {
+            // Only arm wakeup for keys currently reading HIGH so a stuck button
+            // cannot re-trigger a boot loop.
+            let mut safe_mask: u64 = 0;
+            for pin in [config::KEY1_GPIO, config::KEY2_GPIO, config::KEY3_GPIO] {
+                if esp_idf_sys::gpio_get_level(pin as _) != 0 {
+                    safe_mask |= 1 << pin;
+                }
+            }
+            if safe_mask != 0 {
+                esp_idf_sys::esp_sleep_enable_ext1_wakeup(
+                    safe_mask,
+                    esp_idf_sys::esp_sleep_ext1_wakeup_mode_t_ESP_EXT1_WAKEUP_ANY_LOW,
+                );
+            } else {
+                esp_idf_sys::esp_sleep_disable_wakeup_source(
+                    esp_idf_sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_ALL,
+                );
+            }
+            esp_idf_sys::esp_deep_sleep_start();
+        }
+    }
+
     esp_idf_svc::log::EspLogger::initialize_default();
 
     // Suppress verbose NimBLE/GATT info logs
@@ -160,10 +292,18 @@ fn main() -> Result<()> {
         esp_idf_sys::esp_log_level_set(tag.as_ptr(), esp_idf_sys::esp_log_level_t_ESP_LOG_WARN);
     }
 
-    // ESP32-H2 EXT1 wakeup GPIOs are RTC IOs 7–14. Keys use GPIO13 / GPIO11 / GPIO12.
-    const KEY1_GPIO: u32 = 13;
-    const KEY2_GPIO: u32 = 11;
-    const KEY3_GPIO: u32 = 12;
+    // Configure Dynamic Frequency Scaling (32–96 MHz) + Automatic Light Sleep
+    let pm_config = esp_idf_sys::esp_pm_config_t {
+        max_freq_mhz: 96,
+        min_freq_mhz: 32,
+        light_sleep_enable: true,
+    };
+    let pm_err = unsafe { esp_idf_sys::esp_pm_configure(&pm_config as *const _ as *const _) };
+    if pm_err != 0 {
+        println!("Warning: esp_pm_configure failed with {}", pm_err);
+    }
+
+    let is_deepsleep_wakeup = reset_reason == esp_idf_sys::esp_reset_reason_t_ESP_RST_DEEPSLEEP;
 
     // Check wakeup cause before taking peripherals (must be called early)
     let wakeup_gpio_status: u64 = unsafe {
@@ -176,9 +316,9 @@ fn main() -> Result<()> {
     };
     let wakeup_pending: Option<(bool, bool, bool)> = if wakeup_gpio_status != 0 {
         Some((
-            (wakeup_gpio_status & (1 << KEY1_GPIO)) != 0,
-            (wakeup_gpio_status & (1 << KEY2_GPIO)) != 0,
-            (wakeup_gpio_status & (1 << KEY3_GPIO)) != 0,
+            (wakeup_gpio_status & (1 << config::KEY1_GPIO)) != 0,
+            (wakeup_gpio_status & (1 << config::KEY2_GPIO)) != 0,
+            (wakeup_gpio_status & (1 << config::KEY3_GPIO)) != 0,
         ))
     } else {
         None
@@ -209,53 +349,54 @@ fn main() -> Result<()> {
     };
     println!("Initial Key 2 Mode: {:?}", key2_mode);
 
-    // GPIO Setup (RTC-capable pins required for deep-sleep EXT1 wakeup)
-    let key1 = PinDriver::input(peripherals.pins.gpio13, Pull::Up)?;
-    let key2 = PinDriver::input(peripherals.pins.gpio11, Pull::Up)?;
-    let key3 = PinDriver::input(peripherals.pins.gpio12, Pull::Up)?;
+    // Notification primitive for interrupt-driven idle / automatic light sleep
+    let notification = Notification::new();
+    let notifier = notification.notifier();
 
-    // Onboard WS2812 RGB LED (ESP32-H2 SuperMini → GPIO8)
+    // GPIO Setup (RTC-capable pins required for deep-sleep EXT1 & light-sleep GPIO wakeup)
+    let mut key1 = PinDriver::input(peripherals.pins.gpio13, Pull::Up)?;
+    let mut key2 = PinDriver::input(peripherals.pins.gpio11, Pull::Up)?;
+    let mut key3 = PinDriver::input(peripherals.pins.gpio12, Pull::Up)?;
+
+    key1.set_interrupt_type(InterruptType::LowLevel)?;
+    key2.set_interrupt_type(InterruptType::LowLevel)?;
+    key3.set_interrupt_type(InterruptType::LowLevel)?;
+
+    let n1 = notifier.clone();
+    unsafe {
+        key1.subscribe(move || {
+            n1.notify_and_yield(NonZeroU32::new(1).unwrap());
+        })?;
+    }
+    let n2 = notifier.clone();
+    unsafe {
+        key2.subscribe(move || {
+            n2.notify_and_yield(NonZeroU32::new(1).unwrap());
+        })?;
+    }
+    let n3 = notifier.clone();
+    unsafe {
+        key3.subscribe(move || {
+            n3.notify_and_yield(NonZeroU32::new(1).unwrap());
+        })?;
+    }
+
+    unsafe {
+        esp_idf_sys::esp_sleep_enable_gpio_wakeup();
+    }
+
+    // Onboard WS2812 RGB LED (ESP32-H2 SuperMini -> GPIO8)
     // ws2812-esp32-rmt-driver 0.14 still uses the legacy RMT channel API.
     #[allow(deprecated)]
     let mut rgb_led = Ws2812Esp32Rmt::new(peripherals.rmt.channel0, peripherals.pins.gpio8)?;
     set_rgb_led(&mut rgb_led, RGB8::new(0, 0, 0));
 
-    // I2C & Display Setup
-    let sda = peripherals.pins.gpio4;
-    let scl = peripherals.pins.gpio5;
-    let i2c_config = I2cConfig::new().baudrate(100u32.kHz().into());
-    let i2c_driver = I2cDriver::new(peripherals.i2c0, sda, scl, &i2c_config)?;
-
-    let mut display: GraphicsMode<_> = Builder::new().connect_i2c(i2c_driver).into();
-
-    display.init().unwrap_or_else(|e| {
-        println!("Display init error: {:?}", e);
-    });
-    let _ = display.set_contrast(0x10); // Dim the display to save power
-    let _ = display.clear();
-    let welcome_style = MonoTextStyle::new(&FONT_8X13, BinaryColor::On);
-    let tag_style = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
-
-    let _ = Text::with_alignment(
-        "RUSTY BALCON",
-        Point::new(64, 30),
-        welcome_style,
-        Alignment::Center,
-    )
-    .draw(&mut display);
-    let _ = Text::with_alignment(
-        env!("GIT_TAG"),
-        Point::new(64, 45),
-        tag_style,
-        Alignment::Center,
-    )
-    .draw(&mut display);
-    let _ = display.flush();
-    FreeRtos::delay_ms(1500);
-
-    // BLE Setup
+    // BLE Setup BEFORE OLED so advertising starts immediately on deep-sleep wakeup
+    // and RF calibration inrush does not overlap with OLED charge-pump startup.
     let _ = BLEDevice::set_device_name("Rusty-Balcon");
     let device = BLEDevice::take();
+    let _ = device.set_power(PowerType::Default, PowerLevel::P3);
+    let _ = device.set_power(PowerType::Advertising, PowerLevel::P3);
     device
         .security()
         .set_auth(AuthReq::all())
@@ -309,40 +450,129 @@ fn main() -> Result<()> {
         .name("Rusty-Balcon")
         .appearance(0x03C1) // Keyboard
         .add_service_uuid(esp32_nimble::utilities::BleUuid::from_uuid16(0x1812));
-    advertising.lock().set_data(&mut ad_data)?;
-    println!("Starting advertising on boot...");
-    if let Err(e) = advertising.lock().start() {
-        println!("Failed to start advertising: {:?}", e);
+    {
+        let mut adv = advertising.lock();
+        adv.set_data(&mut ad_data)?;
+        adv.min_interval(config::ADV_FAST_MIN)
+            .max_interval(config::ADV_FAST_MAX);
+        println!("Starting fast advertising on boot...");
+        if let Err(e) = adv.start() {
+            println!("Failed to start advertising: {:?}", e);
+        }
     }
+
+    // I2C & Display Setup (400 kHz fast mode, initialized after BLE advertising starts)
+    let sda = peripherals.pins.gpio4;
+    let scl = peripherals.pins.gpio5;
+    let i2c_config = I2cConfig::new().baudrate(400u32.kHz().into());
+    let i2c_driver = I2cDriver::new(peripherals.i2c0, sda, scl, &i2c_config)?;
+    let i2c_shared = Rc::new(RefCell::new(i2c_driver));
+    let display_props = DisplayProperties::new(
+        SharedI2cInterface {
+            i2c: i2c_shared.clone(),
+            addr: config::OLED_I2C_ADDR,
+        },
+        DisplaySize::Display128x64,
+        DisplayRotation::Rotate0,
+    );
+    let mut display: GraphicsMode<_> = DisplayModeTrait::new(display_props);
+
+    display.init().unwrap_or_else(|e| {
+        println!("Display init error: {:?}", e);
+    });
+    let _ = display.set_contrast(0x10); // Dim the display to save power
+    if !is_deepsleep_wakeup {
+        display.clear();
+        let welcome_style = MonoTextStyle::new(&FONT_8X13, BinaryColor::On);
+        let tag_style = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
+
+        let _ = Text::with_alignment(
+            "RUSTY BALCON",
+            Point::new(64, 30),
+            welcome_style,
+            Alignment::Center,
+        )
+        .draw(&mut display);
+        let _ = Text::with_alignment(
+            env!("GIT_TAG"),
+            Point::new(64, 45),
+            tag_style,
+            Alignment::Center,
+        )
+        .draw(&mut display);
+        let _ = display.flush();
+        FreeRtos::delay_ms(config::SPLASH_DURATION_MS);
+    }
+
+    // Boot survived initialization without brownout
+    BROWNOUT_STREAK.store(0, Ordering::Relaxed);
 
     let mut state = MachineState::Idle;
     let server_arc = Arc::new(Mutex::new(MachineState::Idle));
-    let server_arc_clone = server_arc.clone();
+    let auth_ready = Arc::new(AtomicBool::new(false));
 
+    let server_arc_clone = server_arc.clone();
+    let auth_ready_conn = auth_ready.clone();
+    let n_conn = notifier.clone();
     server.on_connect(move |server, desc| {
         println!("BLE Connected: {:?}", desc);
-        let mut s = server_arc_clone.lock().unwrap();
-        *s = MachineState::Connected;
+        auth_ready_conn.store(false, Ordering::Release);
+        {
+            let mut s = server_arc_clone.lock().unwrap();
+            *s = MachineState::Connected;
+        }
 
-        // macOS prefers specific connection parameters for HID
-        if let Err(e) = server.update_conn_params(desc.conn_handle(), 12, 12, 0, 400) {
+        // 15ms interval with slave latency 30 (~465ms idle wake period, zero keypress latency)
+        if let Err(e) = server.update_conn_params(desc.conn_handle(), 12, 12, 30, 400) {
             println!("Failed to update conn params: {:?}", e);
+        }
+        unsafe {
+            n_conn.notify_and_yield(NonZeroU32::new(1).unwrap());
         }
     });
 
     let server_arc_clone2 = server_arc.clone();
+    let auth_ready_disc = auth_ready.clone();
+    let n_disc = notifier.clone();
     server.on_disconnect(move |desc, reason| {
         println!("BLE Disconnected: {:?}, reason: {:?}", desc, reason);
-        let mut s = server_arc_clone2.lock().unwrap();
-        *s = MachineState::Idle;
+        auth_ready_disc.store(false, Ordering::Release);
+        {
+            let mut s = server_arc_clone2.lock().unwrap();
+            *s = MachineState::Idle;
+        }
+        unsafe {
+            n_disc.notify_and_yield(NonZeroU32::new(1).unwrap());
+        }
+    });
+
+    let auth_ready_cb = auth_ready.clone();
+    let n_auth = notifier.clone();
+    server.on_authentication_complete(move |_server, _desc, res| {
+        if res.is_ok() {
+            auth_ready_cb.store(true, Ordering::Release);
+            unsafe {
+                n_auth.notify_and_yield(NonZeroU32::new(1).unwrap());
+            }
+        }
     });
 
     let mut last_activity = Instant::now();
+    let mut idle_since = Instant::now();
+    let mut fast_advertising = true;
     let mut pairing_hold_start: Option<Instant> = None;
     let mut mode_hold_start: Option<Instant> = None;
     let mut mode_hold_triggered = false;
     let mut mode_toast_until: Option<Instant> = None;
-    let mut last_display_state = (MachineState::Idle, true, true, true, Key2Mode::Voice, true, false); // Force initial draw
+    let mut last_display_state = (
+        MachineState::Idle,
+        true,
+        true,
+        true,
+        Key2Mode::Voice,
+        true,
+        false,
+    ); // Force initial draw
     let mut last_kb_report = [0u8; 8];
     let mut last_cons_report = [0u8; 1];
     let mut display_is_on = true;
@@ -364,6 +594,17 @@ fn main() -> Result<()> {
             println!("State changed: {:?} -> {:?}", state, new_state);
             if new_state == MachineState::Connected {
                 connect_time = Some(now);
+                fast_advertising = false;
+            } else if new_state == MachineState::Idle {
+                idle_since = now;
+                fast_advertising = true;
+                let mut adv = advertising.lock();
+                let _ = adv.stop();
+                adv.min_interval(config::ADV_FAST_MIN)
+                    .max_interval(config::ADV_FAST_MAX);
+                if let Err(e) = adv.start() {
+                    println!("Failed to restart fast advertising: {:?}", e);
+                }
             }
             state = new_state;
         }
@@ -399,20 +640,41 @@ fn main() -> Result<()> {
             last_led_color = led_color;
         }
 
-        // Deep sleep only when Idle + inactive. Stay awake while Connected so BLE stays hot.
+        // Relax advertising interval after 30s in Idle to save radio power
+        if state == MachineState::Idle
+            && fast_advertising
+            && wakeup_key_to_send.is_none()
+            && now.duration_since(idle_since) >= config::FAST_ADV_DURATION
+        {
+            println!("Switching to slow BLE advertising...");
+            let mut adv = advertising.lock();
+            let _ = adv.stop();
+            adv.min_interval(config::ADV_SLOW_MIN)
+                .max_interval(config::ADV_SLOW_MAX);
+            if let Err(e) = adv.start() {
+                println!("Failed to start slow advertising: {:?}", e);
+            }
+            fast_advertising = false;
+        }
+
+        // Deep sleep only when Idle + inactive. Stay awake (in light sleep) while Connected.
         if state == MachineState::Idle
             && now.duration_since(last_activity) >= config::INACTIVITY_TIMEOUT
         {
-            println!("No activity for 30m while Idle. Entering deep sleep...");
+            println!("No activity for 5m while Idle. Entering deep sleep...");
+            let _ = advertising.lock().stop();
             set_rgb_led(&mut rgb_led, RGB8::new(0, 0, 0));
-            let _ = display.clear();
-            let _ = display.flush();
-            FreeRtos::delay_ms(100);
+            oled_power_off(&i2c_shared);
+            FreeRtos::delay_ms(20);
 
             unsafe {
-                // Wake on GPIO13 / GPIO11 / GPIO12 low (ESP32-H2 EXT1 / RTC IO 7–14)
-                const WAKEUP_PIN_MASK: u64 =
-                    (1 << KEY1_GPIO) | (1 << KEY2_GPIO) | (1 << KEY3_GPIO);
+                for pin in [config::KEY1_GPIO, config::KEY2_GPIO, config::KEY3_GPIO] {
+                    esp_idf_sys::gpio_wakeup_disable(pin as _);
+                }
+                // Wake on GPIO13 / GPIO11 / GPIO12 low (ESP32-H2 EXT1 / RTC IO 7-14)
+                const WAKEUP_PIN_MASK: u64 = (1 << config::KEY1_GPIO)
+                    | (1 << config::KEY2_GPIO)
+                    | (1 << config::KEY3_GPIO);
                 esp_idf_sys::esp_sleep_enable_ext1_wakeup(
                     WAKEUP_PIN_MASK,
                     esp_idf_sys::esp_sleep_ext1_wakeup_mode_t_ESP_EXT1_WAKEUP_ANY_LOW,
@@ -428,10 +690,10 @@ fn main() -> Result<()> {
                     if now.duration_since(start) >= config::MODE_HOLD_DURATION {
                         key2_mode = key2_mode.toggle();
                         println!("Key 2 Mode changed to: {:?}", key2_mode);
-                        if let Some(nvs) = &mut nvs {
-                            if let Err(e) = nvs.set_u8("k2_mode", key2_mode.to_u8()) {
-                                println!("Failed to save k2_mode to NVS: {:?}", e);
-                            }
+                        if let Some(nvs) = &mut nvs
+                            && let Err(e) = nvs.set_u8("k2_mode", key2_mode.to_u8())
+                        {
+                            println!("Failed to save k2_mode to NVS: {:?}", e);
                         }
                         mode_hold_triggered = true;
                         mode_toast_until = Some(now + Duration::from_secs(2));
@@ -459,18 +721,25 @@ fn main() -> Result<()> {
         // Pairing Toggle (Hold Key 1 + Key 3 for 5s)
         if k1_p && k3_p && !k2_p {
             if let Some(start) = pairing_hold_start {
-                if now.duration_since(start) >= config::PAIRING_HOLD_DURATION {
-                    if state != MachineState::Pairing {
-                        println!("Manual Pairing Start (Clearing all bonds)...");
-                        unsafe {
-                            esp_idf_sys::ble_store_clear();
-                        }
-                        if let Err(e) = advertising.lock().start() {
+                if now.duration_since(start) >= config::PAIRING_HOLD_DURATION
+                    && state != MachineState::Pairing
+                {
+                    println!("Manual Pairing Start (Clearing all bonds)...");
+                    unsafe {
+                        esp_idf_sys::ble_store_clear();
+                    }
+                    {
+                        let mut adv = advertising.lock();
+                        let _ = adv.stop();
+                        adv.min_interval(config::ADV_FAST_MIN)
+                            .max_interval(config::ADV_FAST_MAX);
+                        if let Err(e) = adv.start() {
                             println!("Failed to start pairing advertising: {:?}", e);
                         }
-                        let mut s = server_arc.lock().unwrap();
-                        *s = MachineState::Pairing;
                     }
+                    fast_advertising = true;
+                    let mut s = server_arc.lock().unwrap();
+                    *s = MachineState::Pairing;
                 }
             } else {
                 pairing_hold_start = Some(now);
@@ -482,23 +751,33 @@ fn main() -> Result<()> {
         // Display Power Management
         let inactivity_duration = now.duration_since(last_activity);
         let is_mode_toast = mode_toast_until.is_some_and(|until| now < until);
+        if !is_mode_toast {
+            mode_toast_until = None;
+        }
         let target_display_on = state == MachineState::Pairing
             || inactivity_duration < config::DISPLAY_TIMEOUT
             || is_mode_toast;
 
+        let mut just_woke_display = false;
         if target_display_on != display_is_on {
             if target_display_on {
-                let _ = display.set_contrast(0x10);
+                // Force redraw BEFORE turning OLED charge pump back on to avoid stale pixel flash
+                last_display_state = (
+                    MachineState::Idle,
+                    true,
+                    true,
+                    true,
+                    Key2Mode::Voice,
+                    true,
+                    false,
+                );
+                just_woke_display = true;
             } else {
-                let _ = display.set_contrast(0);
-                let _ = display.clear();
+                display.clear();
                 let _ = display.flush();
+                oled_power_off(&i2c_shared);
             }
             display_is_on = target_display_on;
-            if display_is_on {
-                // Force redraw when turning back on
-                last_display_state = (MachineState::Idle, true, true, true, Key2Mode::Voice, true, false);
-            }
         }
 
         // Update Display
@@ -516,7 +795,7 @@ fn main() -> Result<()> {
         );
 
         if display_is_on && current_display_state != last_display_state {
-            let _ = display.clear();
+            display.clear();
 
             let header_style = MonoTextStyle::new(&FONT_6X10, BinaryColor::On);
             let status_style = MonoTextStyle::new(&FONT_8X13, BinaryColor::On);
@@ -607,46 +886,56 @@ fn main() -> Result<()> {
             if let Err(e) = display.flush() {
                 println!("Display flush error: {:?}", e);
             }
+            if just_woke_display {
+                oled_power_on(&i2c_shared);
+            }
             last_display_state = current_display_state;
+        } else if just_woke_display {
+            oled_power_on(&i2c_shared);
         }
 
         match state {
             MachineState::Connected => {
-                // Replay the key that woke us from deep sleep, once BLE stabilizes
+                // Replay the key that woke us from deep sleep as soon as auth completes
+                // (or after a short fallback delay)
                 if let Some(ct) = connect_time {
-                    if now.duration_since(ct) >= Duration::from_millis(500) {
-                        if let Some((k1_wake, k2_wake, k3_wake)) = wakeup_key_to_send.take() {
-                            println!(
-                                "Replaying wakeup key: k1={} k2={} k3={}",
-                                k1_wake, k2_wake, k3_wake
-                            );
-                            let esc_wake = k2_wake && key2_mode == Key2Mode::Esc;
-                            let voice_wake = k2_wake && key2_mode == Key2Mode::Voice;
+                    let elapsed = now.duration_since(ct);
+                    let ready = (auth_ready.load(Ordering::Acquire)
+                        && elapsed >= config::WAKEUP_REPLAY_AUTH_DELAY)
+                        || elapsed >= config::WAKEUP_REPLAY_FALLBACK_DELAY;
+                    if ready
+                        && let Some((k1_wake, k2_wake, k3_wake)) = wakeup_key_to_send.take()
+                    {
+                        println!(
+                            "Replaying wakeup key: k1={} k2={} k3={}",
+                            k1_wake, k2_wake, k3_wake
+                        );
+                        let esc_wake = k2_wake && key2_mode == Key2Mode::Esc;
+                        let voice_wake = k2_wake && key2_mode == Key2Mode::Voice;
 
-                            if k3_wake || esc_wake {
-                                keyboard_report
-                                    .lock()
-                                    .set_value(&hid::create_keyboard_report(k3_wake, esc_wake));
-                                keyboard_report.lock().notify();
-                                FreeRtos::delay_ms(50);
-                                keyboard_report
-                                    .lock()
-                                    .set_value(&hid::create_keyboard_report(false, false));
-                                keyboard_report.lock().notify();
-                                last_kb_report = [0u8; 8];
-                            }
-                            if k1_wake || voice_wake {
-                                consumer_report
-                                    .lock()
-                                    .set_value(&hid::create_consumer_report(k1_wake, voice_wake));
-                                consumer_report.lock().notify();
-                                FreeRtos::delay_ms(50);
-                                consumer_report
-                                    .lock()
-                                    .set_value(&hid::create_consumer_report(false, false));
-                                consumer_report.lock().notify();
-                                last_cons_report = [0u8; 1];
-                            }
+                        if k3_wake || esc_wake {
+                            keyboard_report
+                                .lock()
+                                .set_value(&hid::create_keyboard_report(k3_wake, esc_wake));
+                            keyboard_report.lock().notify();
+                            FreeRtos::delay_ms(50);
+                            keyboard_report
+                                .lock()
+                                .set_value(&hid::create_keyboard_report(false, false));
+                            keyboard_report.lock().notify();
+                            last_kb_report = [0u8; 8];
+                        }
+                        if k1_wake || voice_wake {
+                            consumer_report
+                                .lock()
+                                .set_value(&hid::create_consumer_report(k1_wake, voice_wake));
+                            consumer_report.lock().notify();
+                            FreeRtos::delay_ms(50);
+                            consumer_report
+                                .lock()
+                                .set_value(&hid::create_consumer_report(false, false));
+                            consumer_report.lock().notify();
+                            last_cons_report = [0u8; 1];
                         }
                     }
                 }
@@ -677,6 +966,82 @@ fn main() -> Result<()> {
             MachineState::Pairing => {}
         }
 
-        FreeRtos::delay_ms(10);
+        // Sleep / Wait Strategy:
+        // - Active keypress or LED flash -> 10ms poll for debounce & hold timing
+        // - Pairing heartbeat -> 20ms poll for smooth 50 Hz LED animation
+        // - Truly idle -> block on FreeRTOS task notification so tickless idle
+        //   automatically enters light sleep until a key interrupt or next timer deadline
+        if any_key || key_flash_until.is_some() {
+            FreeRtos::delay_ms(10);
+        } else if state == MachineState::Pairing {
+            FreeRtos::delay_ms(20);
+        } else {
+            let mut next_deadline: Option<Duration> = None;
+            let mut push_deadline = |d: Duration| {
+                next_deadline = Some(match next_deadline {
+                    Some(cur) => cur.min(d),
+                    None => d,
+                });
+            };
+
+            if let Some(until) = mode_toast_until {
+                push_deadline(until.saturating_duration_since(now));
+            }
+            if display_is_on {
+                push_deadline(config::DISPLAY_TIMEOUT.saturating_sub(now.duration_since(last_activity)));
+            }
+            if state == MachineState::Idle {
+                if fast_advertising && wakeup_key_to_send.is_none() {
+                    push_deadline(
+                        config::FAST_ADV_DURATION.saturating_sub(now.duration_since(idle_since)),
+                    );
+                }
+                push_deadline(
+                    config::INACTIVITY_TIMEOUT.saturating_sub(now.duration_since(last_activity)),
+                );
+            }
+            if state == MachineState::Connected
+                && wakeup_key_to_send.is_some()
+                && let Some(ct) = connect_time
+            {
+                push_deadline(
+                    config::WAKEUP_REPLAY_FALLBACK_DELAY
+                        .saturating_sub(now.duration_since(ct)),
+                );
+            }
+
+            unsafe {
+                for pin in [config::KEY1_GPIO, config::KEY2_GPIO, config::KEY3_GPIO] {
+                    esp_idf_sys::gpio_wakeup_enable(
+                        pin as _,
+                        esp_idf_sys::gpio_int_type_t_GPIO_INTR_LOW_LEVEL,
+                    );
+                }
+            }
+            let _ = key1.enable_interrupt();
+            let _ = key2.enable_interrupt();
+            let _ = key3.enable_interrupt();
+
+            // Re-check after arming interrupts to close TOCTOU window
+            let still_idle = !key1.is_low()
+                && !key2.is_low()
+                && !key3.is_low()
+                && *server_arc.lock().unwrap() == state;
+            if still_idle {
+                let wait_ticks = next_deadline
+                    .map(|d| TickType::from(d).ticks().max(1))
+                    .unwrap_or(BLOCK);
+                let _ = notification.wait(wait_ticks);
+            }
+
+            let _ = key1.disable_interrupt();
+            let _ = key2.disable_interrupt();
+            let _ = key3.disable_interrupt();
+            unsafe {
+                for pin in [config::KEY1_GPIO, config::KEY2_GPIO, config::KEY3_GPIO] {
+                    esp_idf_sys::gpio_wakeup_disable(pin as _);
+                }
+            }
+        }
     }
 }
