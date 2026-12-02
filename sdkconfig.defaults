@@ -6,7 +6,7 @@ CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_NVS_PERSIST=y
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
 CONFIG_BT_NIMBLE_MAX_BONDS=5
-CONFIG_BT_NIMBLE_MAX_CCCDS=5
+CONFIG_BT_NIMBLE_MAX_CCCDS=32
 
 # Match ESP32-H2 module flash (boot log reports 4MB).
 # Mismatch with a leftover bootloader/partition table causes

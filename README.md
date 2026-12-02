@@ -49,7 +49,7 @@
 
 ## Prerequisites
 
-- [Rust Toolchain](https://rustup.rs/) (1.88+)
+- [Rust Toolchain](https://rustup.rs/) (1.97+)
 - [espup](https://github.com/esp-rs/espup) for ESP-RS toolchain setup
 - [ldproxy](https://github.com/esp-rs/ldproxy) for linking
 - `espflash` for flashing: `cargo install espflash`

@@ -7,7 +7,7 @@ use esp_idf_hal::task::notification::Notification;
 use esp_idf_hal::units::*;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
-use esp32_nimble::{BLEAdvertisementData, BLEDevice, BLEHIDDevice, NimbleProperties, enums::*};
+use esp32_nimble::{BLEAdvertisementData, BLEDevice, BLEHIDDevice, enums::*};
 use smart_leds::{RGB8, SmartLedsWrite};
 use std::cell::RefCell;
 use std::num::NonZeroU32;
@@ -57,7 +57,7 @@ mod config {
     pub const ADV_SLOW_MIN: u16 = 244; // 152.5ms (Apple guideline)
     pub const ADV_SLOW_MAX: u16 = 338; // 211.25ms
     pub const WAKEUP_REPLAY_AUTH_DELAY: Duration = Duration::from_millis(80);
-    pub const WAKEUP_REPLAY_FALLBACK_DELAY: Duration = Duration::from_millis(400);
+    pub const WAKEUP_REPLAY_TIMEOUT: Duration = Duration::from_secs(3);
 
     pub const KEY_ENTER: u8 = 0x28; // Enter / Return
     pub const KEY_ESC: u8 = 0x29; // Escape
@@ -386,9 +386,7 @@ fn main() -> Result<()> {
     }
 
     // Onboard WS2812 RGB LED (ESP32-H2 SuperMini -> GPIO8)
-    // ws2812-esp32-rmt-driver 0.14 still uses the legacy RMT channel API.
-    #[allow(deprecated)]
-    let mut rgb_led = Ws2812Esp32Rmt::new(peripherals.rmt.channel0, peripherals.pins.gpio8)?;
+    let mut rgb_led = Ws2812Esp32Rmt::new(peripherals.pins.gpio8)?;
     set_rgb_led(&mut rgb_led, RGB8::new(0, 0, 0));
 
     // BLE Setup BEFORE OLED so advertising starts immediately on deep-sleep wakeup
@@ -399,50 +397,107 @@ fn main() -> Result<()> {
     let _ = device.set_power(PowerType::Advertising, PowerLevel::P3);
     device
         .security()
-        .set_auth(AuthReq::all())
+        .set_auth(AuthReq::Bond | AuthReq::Sc)
         .set_io_cap(SecurityIOCap::NoInputNoOutput)
         .resolve_rpa();
 
     let server = device.get_server();
 
-    // Mandatory for macOS/iOS HID: Device Info Service
-    let info_service = server.create_service(esp32_nimble::utilities::BleUuid::from_uuid16(0x180A));
-    info_service
-        .lock()
-        .create_characteristic(
-            esp32_nimble::utilities::BleUuid::from_uuid16(0x2A29),
-            NimbleProperties::READ,
-        )
-        .lock()
-        .set_value(b"Rusty-Balcon Team");
-    info_service
-        .lock()
-        .create_characteristic(
-            esp32_nimble::utilities::BleUuid::from_uuid16(0x2A24),
-            NimbleProperties::READ,
-        )
-        .lock()
-        .set_value(b"RB-01");
-
-    // Battery Service (Ensures macOS sees it as a proper peripheral)
-    let battery_service =
-        server.create_service(esp32_nimble::utilities::BleUuid::from_uuid16(0x180F));
-    battery_service
-        .lock()
-        .create_characteristic(
-            esp32_nimble::utilities::BleUuid::from_uuid16(0x2A19),
-            NimbleProperties::READ | NimbleProperties::READ_ENC | NimbleProperties::NOTIFY,
-        )
-        .lock()
-        .set_value(&[100]);
-
     let mut hid = BLEHIDDevice::new(server);
-    hid.report_map(hid::REPORT_DESCRIPTOR);
+    hid.manufacturer("Rusty-Balcon Team");
     hid.pnp(0x02, 0x05ac, 0x820a, 0x0210); // Apple Magic Keyboard mock
+    hid.hid_info(0x00, 0x01); // HID v1.11, country=0, RemoteWake
+    hid.report_map(hid::REPORT_DESCRIPTOR);
     hid.set_battery_level(100);
 
     let keyboard_report = hid.input_report(1);
     let consumer_report = hid.input_report(2);
+
+    let server_arc = Arc::new(Mutex::new(MachineState::Idle));
+    let auth_ready = Arc::new(AtomicBool::new(false));
+
+    let n_kb_sub = notifier.clone();
+    keyboard_report.lock().on_subscribe(move |_, desc, sub| {
+        println!(
+            "HID keyboard subscribe: {:?} ({:?})",
+            sub,
+            desc.id_address()
+        );
+        unsafe {
+            n_kb_sub.notify_and_yield(NonZeroU32::new(1).unwrap());
+        }
+    });
+
+    let n_cons_sub = notifier.clone();
+    consumer_report.lock().on_subscribe(move |_, desc, sub| {
+        println!(
+            "HID consumer subscribe: {:?} ({:?})",
+            sub,
+            desc.id_address()
+        );
+        unsafe {
+            n_cons_sub.notify_and_yield(NonZeroU32::new(1).unwrap());
+        }
+    });
+
+    let server_arc_clone = server_arc.clone();
+    let auth_ready_conn = auth_ready.clone();
+    let n_conn = notifier.clone();
+    server.on_connect(move |_server, desc| {
+        println!("BLE Connected: {:?}", desc);
+        auth_ready_conn.store(false, Ordering::Release);
+        {
+            let mut s = server_arc_clone.lock().unwrap();
+            *s = MachineState::Connected;
+        }
+
+        if !desc.encrypted() {
+            let rc = unsafe { esp_idf_sys::ble_gap_security_initiate(desc.conn_handle()) };
+            if rc != 0 && rc != esp_idf_sys::BLE_HS_EALREADY as i32 {
+                println!("ble_gap_security_initiate failed: rc={}", rc);
+            }
+        }
+        unsafe {
+            n_conn.notify_and_yield(NonZeroU32::new(1).unwrap());
+        }
+    });
+
+    let server_arc_clone2 = server_arc.clone();
+    let auth_ready_disc = auth_ready.clone();
+    let n_disc = notifier.clone();
+    server.on_disconnect(move |desc, reason| {
+        println!("BLE Disconnected: {:?}, reason: {:?}", desc, reason);
+        auth_ready_disc.store(false, Ordering::Release);
+        {
+            let mut s = server_arc_clone2.lock().unwrap();
+            if *s != MachineState::Pairing {
+                *s = MachineState::Idle;
+            }
+        }
+        unsafe {
+            n_disc.notify_and_yield(NonZeroU32::new(1).unwrap());
+        }
+    });
+
+    let auth_ready_cb = auth_ready.clone();
+    let n_auth = notifier.clone();
+    server.on_authentication_complete(move |server, desc, res| {
+        if res.is_ok() && desc.encrypted() {
+            println!("BLE Auth Complete: {:?}, id={:?}", desc, desc.id_address());
+            auth_ready_cb.store(true, Ordering::Release);
+            // 15ms interval with slave latency 30 (~465ms idle wake period, zero keypress latency)
+            if let Err(e) = server.update_conn_params(desc.conn_handle(), 12, 12, 30, 400) {
+                println!("Failed to update conn params: {:?}", e);
+            }
+            unsafe {
+                n_auth.notify_and_yield(NonZeroU32::new(1).unwrap());
+            }
+        } else {
+            println!("BLE Auth Failed: res={:?}, desc={:?}", res, desc);
+            auth_ready_cb.store(false, Ordering::Release);
+            let _ = server.disconnect(desc.conn_handle());
+        }
+    });
 
     let advertising = device.get_advertising();
     let mut ad_data = BLEAdvertisementData::new();
@@ -508,54 +563,6 @@ fn main() -> Result<()> {
     BROWNOUT_STREAK.store(0, Ordering::Relaxed);
 
     let mut state = MachineState::Idle;
-    let server_arc = Arc::new(Mutex::new(MachineState::Idle));
-    let auth_ready = Arc::new(AtomicBool::new(false));
-
-    let server_arc_clone = server_arc.clone();
-    let auth_ready_conn = auth_ready.clone();
-    let n_conn = notifier.clone();
-    server.on_connect(move |server, desc| {
-        println!("BLE Connected: {:?}", desc);
-        auth_ready_conn.store(false, Ordering::Release);
-        {
-            let mut s = server_arc_clone.lock().unwrap();
-            *s = MachineState::Connected;
-        }
-
-        // 15ms interval with slave latency 30 (~465ms idle wake period, zero keypress latency)
-        if let Err(e) = server.update_conn_params(desc.conn_handle(), 12, 12, 30, 400) {
-            println!("Failed to update conn params: {:?}", e);
-        }
-        unsafe {
-            n_conn.notify_and_yield(NonZeroU32::new(1).unwrap());
-        }
-    });
-
-    let server_arc_clone2 = server_arc.clone();
-    let auth_ready_disc = auth_ready.clone();
-    let n_disc = notifier.clone();
-    server.on_disconnect(move |desc, reason| {
-        println!("BLE Disconnected: {:?}, reason: {:?}", desc, reason);
-        auth_ready_disc.store(false, Ordering::Release);
-        {
-            let mut s = server_arc_clone2.lock().unwrap();
-            *s = MachineState::Idle;
-        }
-        unsafe {
-            n_disc.notify_and_yield(NonZeroU32::new(1).unwrap());
-        }
-    });
-
-    let auth_ready_cb = auth_ready.clone();
-    let n_auth = notifier.clone();
-    server.on_authentication_complete(move |_server, _desc, res| {
-        if res.is_ok() {
-            auth_ready_cb.store(true, Ordering::Release);
-            unsafe {
-                n_auth.notify_and_yield(NonZeroU32::new(1).unwrap());
-            }
-        }
-    });
 
     let mut last_activity = Instant::now();
     let mut idle_since = Instant::now();
@@ -571,6 +578,7 @@ fn main() -> Result<()> {
         true,
         Key2Mode::Voice,
         true,
+        false,
         false,
     ); // Force initial draw
     let mut last_kb_report = [0u8; 8];
@@ -672,9 +680,8 @@ fn main() -> Result<()> {
                     esp_idf_sys::gpio_wakeup_disable(pin as _);
                 }
                 // Wake on GPIO13 / GPIO11 / GPIO12 low (ESP32-H2 EXT1 / RTC IO 7-14)
-                const WAKEUP_PIN_MASK: u64 = (1 << config::KEY1_GPIO)
-                    | (1 << config::KEY2_GPIO)
-                    | (1 << config::KEY3_GPIO);
+                const WAKEUP_PIN_MASK: u64 =
+                    (1 << config::KEY1_GPIO) | (1 << config::KEY2_GPIO) | (1 << config::KEY3_GPIO);
                 esp_idf_sys::esp_sleep_enable_ext1_wakeup(
                     WAKEUP_PIN_MASK,
                     esp_idf_sys::esp_sleep_ext1_wakeup_mode_t_ESP_EXT1_WAKEUP_ANY_LOW,
@@ -725,6 +732,25 @@ fn main() -> Result<()> {
                     && state != MachineState::Pairing
                 {
                     println!("Manual Pairing Start (Clearing all bonds)...");
+                    {
+                        let mut s = server_arc.lock().unwrap();
+                        *s = MachineState::Pairing;
+                    }
+                    auth_ready.store(false, Ordering::Release);
+
+                    let handles: Vec<u16> = server.connections().map(|d| d.conn_handle()).collect();
+                    for h in &handles {
+                        let _ = server.disconnect(*h);
+                    }
+                    if !handles.is_empty() {
+                        for _ in 0..20 {
+                            if server.connected_count() == 0 {
+                                break;
+                            }
+                            FreeRtos::delay_ms(10);
+                        }
+                    }
+
                     unsafe {
                         esp_idf_sys::ble_store_clear();
                     }
@@ -738,8 +764,6 @@ fn main() -> Result<()> {
                         }
                     }
                     fast_advertising = true;
-                    let mut s = server_arc.lock().unwrap();
-                    *s = MachineState::Pairing;
                 }
             } else {
                 pairing_hold_start = Some(now);
@@ -770,6 +794,7 @@ fn main() -> Result<()> {
                     Key2Mode::Voice,
                     true,
                     false,
+                    false,
                 );
                 just_woke_display = true;
             } else {
@@ -784,6 +809,7 @@ fn main() -> Result<()> {
         let is_pairing_blink = state == MachineState::Pairing
             && (now.duration_since(blink_timer).as_millis() % 1000 < 500);
         let is_reconnecting = wakeup_key_to_send.is_some();
+        let is_auth_ready = auth_ready.load(Ordering::Acquire);
         let current_display_state = (
             state,
             k1_p,
@@ -792,6 +818,7 @@ fn main() -> Result<()> {
             key2_mode,
             is_pairing_blink || is_reconnecting,
             is_mode_toast,
+            is_auth_ready,
         );
 
         if display_is_on && current_display_state != last_display_state {
@@ -836,7 +863,13 @@ fn main() -> Result<()> {
                             "-- PAIRING --"
                         }
                     }
-                    MachineState::Connected => "CONNECTED",
+                    MachineState::Connected => {
+                        if is_auth_ready {
+                            "CONNECTED"
+                        } else {
+                            "SECURING..."
+                        }
+                    }
                 }
             };
             let _ = Text::with_alignment(
@@ -896,70 +929,80 @@ fn main() -> Result<()> {
 
         match state {
             MachineState::Connected => {
-                // Replay the key that woke us from deep sleep as soon as auth completes
-                // (or after a short fallback delay)
+                // Replay the key that woke us from deep sleep once auth & CCCD subscription are ready.
                 if let Some(ct) = connect_time {
                     let elapsed = now.duration_since(ct);
-                    let ready = (auth_ready.load(Ordering::Acquire)
-                        && elapsed >= config::WAKEUP_REPLAY_AUTH_DELAY)
-                        || elapsed >= config::WAKEUP_REPLAY_FALLBACK_DELAY;
-                    if ready
-                        && let Some((k1_wake, k2_wake, k3_wake)) = wakeup_key_to_send.take()
+                    if wakeup_key_to_send.is_some() && elapsed >= config::WAKEUP_REPLAY_TIMEOUT {
+                        println!("Dropping stale wakeup key (auth/subscribe timeout)");
+                        wakeup_key_to_send = None;
+                    } else if is_auth_ready
+                        && elapsed >= config::WAKEUP_REPLAY_AUTH_DELAY
+                        && let Some((k1_wake, k2_wake, k3_wake)) = wakeup_key_to_send
                     {
-                        println!(
-                            "Replaying wakeup key: k1={} k2={} k3={}",
-                            k1_wake, k2_wake, k3_wake
-                        );
                         let esc_wake = k2_wake && key2_mode == Key2Mode::Esc;
                         let voice_wake = k2_wake && key2_mode == Key2Mode::Voice;
+                        let need_kb = k3_wake || esc_wake;
+                        let need_cons = k1_wake || voice_wake;
 
-                        if k3_wake || esc_wake {
-                            keyboard_report
-                                .lock()
-                                .set_value(&hid::create_keyboard_report(k3_wake, esc_wake));
-                            keyboard_report.lock().notify();
-                            FreeRtos::delay_ms(50);
-                            keyboard_report
-                                .lock()
-                                .set_value(&hid::create_keyboard_report(false, false));
-                            keyboard_report.lock().notify();
-                            last_kb_report = [0u8; 8];
-                        }
-                        if k1_wake || voice_wake {
-                            consumer_report
-                                .lock()
-                                .set_value(&hid::create_consumer_report(k1_wake, voice_wake));
-                            consumer_report.lock().notify();
-                            FreeRtos::delay_ms(50);
-                            consumer_report
-                                .lock()
-                                .set_value(&hid::create_consumer_report(false, false));
-                            consumer_report.lock().notify();
-                            last_cons_report = [0u8; 1];
+                        let kb_ready = !need_kb || keyboard_report.lock().subscribed_count() > 0;
+                        let cons_ready =
+                            !need_cons || consumer_report.lock().subscribed_count() > 0;
+
+                        if kb_ready && cons_ready {
+                            wakeup_key_to_send = None;
+                            println!(
+                                "Replaying wakeup key: k1={} k2={} k3={}",
+                                k1_wake, k2_wake, k3_wake
+                            );
+
+                            if need_kb {
+                                keyboard_report
+                                    .lock()
+                                    .set_value(&hid::create_keyboard_report(k3_wake, esc_wake))
+                                    .notify();
+                                FreeRtos::delay_ms(50);
+                                keyboard_report
+                                    .lock()
+                                    .set_value(&hid::create_keyboard_report(false, false))
+                                    .notify();
+                                last_kb_report = [0u8; 8];
+                            }
+                            if need_cons {
+                                consumer_report
+                                    .lock()
+                                    .set_value(&hid::create_consumer_report(k1_wake, voice_wake))
+                                    .notify();
+                                FreeRtos::delay_ms(50);
+                                consumer_report
+                                    .lock()
+                                    .set_value(&hid::create_consumer_report(false, false))
+                                    .notify();
+                                last_cons_report = [0u8; 1];
+                            }
                         }
                     }
                 }
 
                 // Filter out keys if user is holding them for mode toggle
-                let send_k1 = k1_p && !mode_hold_triggered;
-                let send_k2 = k2_p && !mode_hold_triggered;
-                let send_k3 = k3_p;
+                if is_auth_ready {
+                    let send_k1 = k1_p && !mode_hold_triggered;
+                    let send_k2 = k2_p && !mode_hold_triggered;
+                    let send_k3 = k3_p;
 
-                let esc_pressed = send_k2 && key2_mode == Key2Mode::Esc;
-                let voice_pressed = send_k2 && key2_mode == Key2Mode::Voice;
+                    let esc_pressed = send_k2 && key2_mode == Key2Mode::Esc;
+                    let voice_pressed = send_k2 && key2_mode == Key2Mode::Voice;
 
-                let current_kb = hid::create_keyboard_report(send_k3, esc_pressed);
-                if current_kb != last_kb_report {
-                    keyboard_report.lock().set_value(&current_kb);
-                    keyboard_report.lock().notify();
-                    last_kb_report = current_kb;
-                }
+                    let current_kb = hid::create_keyboard_report(send_k3, esc_pressed);
+                    if current_kb != last_kb_report {
+                        keyboard_report.lock().set_value(&current_kb).notify();
+                        last_kb_report = current_kb;
+                    }
 
-                let current_cons = hid::create_consumer_report(send_k1, voice_pressed);
-                if current_cons != last_cons_report {
-                    consumer_report.lock().set_value(&current_cons);
-                    consumer_report.lock().notify();
-                    last_cons_report = current_cons;
+                    let current_cons = hid::create_consumer_report(send_k1, voice_pressed);
+                    if current_cons != last_cons_report {
+                        consumer_report.lock().set_value(&current_cons).notify();
+                        last_cons_report = current_cons;
+                    }
                 }
             }
             MachineState::Idle => {}
@@ -988,7 +1031,9 @@ fn main() -> Result<()> {
                 push_deadline(until.saturating_duration_since(now));
             }
             if display_is_on {
-                push_deadline(config::DISPLAY_TIMEOUT.saturating_sub(now.duration_since(last_activity)));
+                push_deadline(
+                    config::DISPLAY_TIMEOUT.saturating_sub(now.duration_since(last_activity)),
+                );
             }
             if state == MachineState::Idle {
                 if fast_advertising && wakeup_key_to_send.is_none() {
@@ -1004,10 +1049,12 @@ fn main() -> Result<()> {
                 && wakeup_key_to_send.is_some()
                 && let Some(ct) = connect_time
             {
-                push_deadline(
-                    config::WAKEUP_REPLAY_FALLBACK_DELAY
-                        .saturating_sub(now.duration_since(ct)),
-                );
+                let elapsed = now.duration_since(ct);
+                if is_auth_ready && elapsed < config::WAKEUP_REPLAY_AUTH_DELAY {
+                    push_deadline(config::WAKEUP_REPLAY_AUTH_DELAY.saturating_sub(elapsed));
+                } else {
+                    push_deadline(config::WAKEUP_REPLAY_TIMEOUT.saturating_sub(elapsed));
+                }
             }
 
             unsafe {

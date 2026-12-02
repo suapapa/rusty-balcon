@@ -12,7 +12,7 @@
 
 ## Setup Commands
 
-- **Install Rust**: standard `rustup` toolchain (`1.88+`).
+- **Install Rust**: standard `rustup` toolchain (`1.97+`).
 - **Install ESP tooling**: 
   - `cargo install espup`
   - `espup install`
