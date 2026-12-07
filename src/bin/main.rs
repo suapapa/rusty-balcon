@@ -61,6 +61,8 @@ mod config {
     pub const ADV_SLOW_MAX: u16 = 338; // 211.25ms
     pub const WAKEUP_REPLAY_AUTH_DELAY: Duration = Duration::from_millis(80);
     pub const WAKEUP_REPLAY_TIMEOUT: Duration = Duration::from_secs(3);
+    pub const SECURITY_INITIATE_DELAY: Duration = Duration::from_millis(500);
+    pub const AUTH_TIMEOUT: Duration = Duration::from_secs(8);
 
     pub const KEY_ENTER: u8 = 0x28; // Enter / Return
     pub const KEY_ESC: u8 = 0x29; // Escape
@@ -220,6 +222,57 @@ impl<'d> RgbLed<'d> {
             .send_and_wait(&mut self.encoder, &grb, &TransmitConfig::default());
         if self.tx.is_enabled() {
             let _ = self.tx.disable();
+        }
+    }
+}
+
+/// RAII wrapper around an ESP-IDF power-management lock with idempotent acquire/release.
+struct PmLock {
+    handle: esp_idf_sys::esp_pm_lock_handle_t,
+    held: bool,
+}
+
+impl PmLock {
+    fn new(
+        lock_type: esp_idf_sys::esp_pm_lock_type_t,
+        name: &'static std::ffi::CStr,
+    ) -> Option<Self> {
+        let mut handle: esp_idf_sys::esp_pm_lock_handle_t = std::ptr::null_mut();
+        let rc =
+            unsafe { esp_idf_sys::esp_pm_lock_create(lock_type, 0, name.as_ptr(), &mut handle) };
+        if rc == 0 && !handle.is_null() {
+            Some(Self {
+                handle,
+                held: false,
+            })
+        } else {
+            println!("Warning: esp_pm_lock_create failed: rc={}", rc);
+            None
+        }
+    }
+
+    fn set_held(&mut self, hold: bool) {
+        if hold == self.held {
+            return;
+        }
+        let rc = unsafe {
+            if hold {
+                esp_idf_sys::esp_pm_lock_acquire(self.handle)
+            } else {
+                esp_idf_sys::esp_pm_lock_release(self.handle)
+            }
+        };
+        if rc == 0 {
+            self.held = hold;
+        }
+    }
+}
+
+impl Drop for PmLock {
+    fn drop(&mut self) {
+        self.set_held(false);
+        unsafe {
+            let _ = esp_idf_sys::esp_pm_lock_delete(self.handle);
         }
     }
 }
@@ -470,6 +523,7 @@ fn main() -> Result<()> {
         .resolve_rpa();
 
     let server = device.get_server();
+    server.advertise_on_disconnect(false);
 
     let mut hid = BLEHIDDevice::new(server);
     hid.manufacturer("Rusty-Balcon Team");
@@ -483,6 +537,8 @@ fn main() -> Result<()> {
 
     let server_arc = Arc::new(Mutex::new(MachineState::Idle));
     let auth_ready = Arc::new(AtomicBool::new(false));
+    let conn_gen = Arc::new(AtomicU32::new(0));
+    let disc_gen = Arc::new(AtomicU32::new(0));
 
     let n_kb_sub = notifier.clone();
     keyboard_report.lock().on_subscribe(move |_, desc, sub| {
@@ -510,20 +566,15 @@ fn main() -> Result<()> {
 
     let server_arc_clone = server_arc.clone();
     let auth_ready_conn = auth_ready.clone();
+    let conn_gen_conn = conn_gen.clone();
     let n_conn = notifier.clone();
     server.on_connect(move |_server, desc| {
         println!("BLE Connected: {:?}", desc);
-        auth_ready_conn.store(false, Ordering::Release);
+        auth_ready_conn.store(desc.encrypted(), Ordering::Release);
+        conn_gen_conn.fetch_add(1, Ordering::Release);
         {
             let mut s = server_arc_clone.lock().unwrap();
             *s = MachineState::Connected;
-        }
-
-        if !desc.encrypted() {
-            let rc = unsafe { esp_idf_sys::ble_gap_security_initiate(desc.conn_handle()) };
-            if rc != 0 && rc != esp_idf_sys::BLE_HS_EALREADY as i32 {
-                println!("ble_gap_security_initiate failed: rc={}", rc);
-            }
         }
         unsafe {
             n_conn.notify_and_yield(NonZeroU32::new(1).unwrap());
@@ -532,10 +583,12 @@ fn main() -> Result<()> {
 
     let server_arc_clone2 = server_arc.clone();
     let auth_ready_disc = auth_ready.clone();
+    let disc_gen_disc = disc_gen.clone();
     let n_disc = notifier.clone();
     server.on_disconnect(move |desc, reason| {
         println!("BLE Disconnected: {:?}, reason: {:?}", desc, reason);
         auth_ready_disc.store(false, Ordering::Release);
+        disc_gen_disc.fetch_add(1, Ordering::Release);
         {
             let mut s = server_arc_clone2.lock().unwrap();
             if *s != MachineState::Pairing {
@@ -564,6 +617,9 @@ fn main() -> Result<()> {
             println!("BLE Auth Failed: res={:?}, desc={:?}", res, desc);
             auth_ready_cb.store(false, Ordering::Release);
             let _ = server.disconnect(desc.conn_handle());
+            unsafe {
+                n_auth.notify_and_yield(NonZeroU32::new(1).unwrap());
+            }
         }
     });
 
@@ -658,6 +714,14 @@ fn main() -> Result<()> {
     let mut prev_any_key = false;
     let mut key_flash_until: Option<Instant> = None;
     let mut last_led_color = Rgb::OFF;
+    let mut sec_pm_lock = PmLock::new(
+        esp_idf_sys::esp_pm_lock_type_t_ESP_PM_CPU_FREQ_MAX,
+        c"ble_sec",
+    );
+    let mut last_conn_gen: u32 = 0;
+    let mut last_disc_gen: u32 = 0;
+    let mut security_initiated = false;
+    let mut auth_disconnect_sent = false;
 
     loop {
         let now = Instant::now();
@@ -665,14 +729,30 @@ fn main() -> Result<()> {
         let k2_p = key2.is_low();
         let k3_p = key3.is_low();
 
+        let cur_conn_gen = conn_gen.load(Ordering::Acquire);
+        let cur_disc_gen = disc_gen.load(Ordering::Acquire);
         let new_state = *server_arc.lock().unwrap();
-        if new_state != state {
-            println!("State changed: {:?} -> {:?}", state, new_state);
-            if new_state == MachineState::Connected {
+        let conn_changed = cur_conn_gen != last_conn_gen;
+        let disc_changed = cur_disc_gen != last_disc_gen;
+
+        if new_state != state || conn_changed || disc_changed {
+            if new_state != state {
+                println!("State changed: {:?} -> {:?}", state, new_state);
+            }
+            if new_state == MachineState::Connected
+                && (state != MachineState::Connected || conn_changed)
+            {
                 connect_time = Some(now);
                 fast_advertising = false;
-            } else if new_state == MachineState::Idle {
+                security_initiated = false;
+                auth_disconnect_sent = false;
+            } else if new_state == MachineState::Idle
+                && (state != MachineState::Idle || disc_changed)
+            {
                 idle_since = now;
+                connect_time = None;
+                security_initiated = false;
+                auth_disconnect_sent = false;
                 fast_advertising = true;
                 let mut adv = advertising.lock();
                 let _ = adv.stop();
@@ -681,8 +761,22 @@ fn main() -> Result<()> {
                 if let Err(e) = adv.start() {
                     println!("Failed to restart fast advertising: {:?}", e);
                 }
+            } else if new_state == MachineState::Pairing && disc_changed {
+                connect_time = None;
+                security_initiated = false;
+                auth_disconnect_sent = false;
+                fast_advertising = true;
+                let mut adv = advertising.lock();
+                let _ = adv.stop();
+                adv.min_interval(config::ADV_FAST_MIN)
+                    .max_interval(config::ADV_FAST_MAX);
+                if let Err(e) = adv.start() {
+                    println!("Failed to restart pairing advertising: {:?}", e);
+                }
             }
             state = new_state;
+            last_conn_gen = cur_conn_gen;
+            last_disc_gen = cur_disc_gen;
         }
 
         if k1_p || k2_p || k3_p {
@@ -738,6 +832,9 @@ fn main() -> Result<()> {
             && now.duration_since(last_activity) >= config::INACTIVITY_TIMEOUT
         {
             println!("No activity for 5m while Idle. Entering deep sleep...");
+            if let Some(lock) = &mut sec_pm_lock {
+                lock.set_held(false);
+            }
             let _ = advertising.lock().stop();
             rgb_led.set(Rgb::OFF);
             oled_power_off(&i2c_shared);
@@ -832,6 +929,7 @@ fn main() -> Result<()> {
                         }
                     }
                     fast_advertising = true;
+                    last_disc_gen = disc_gen.load(Ordering::Acquire);
                 }
             } else {
                 pairing_hold_start = Some(now);
@@ -873,11 +971,61 @@ fn main() -> Result<()> {
             display_is_on = target_display_on;
         }
 
+        // Securing Watchdog & PM Lock:
+        // - Hold CPU at max freq (disabling light sleep) while encrypting/pairing.
+        // - Delay slave security request so host-initiated encryption isn't raced.
+        // - Recover encrypted state if on_authentication_complete was missed, and
+        //   disconnect stuck unencrypted peers after AUTH_TIMEOUT.
+        let mut is_auth_ready = auth_ready.load(Ordering::Acquire);
+        if state == MachineState::Connected && !is_auth_ready {
+            let conns: Vec<_> = server.connections().collect();
+            if conns.is_empty() {
+                println!("Connected state with 0 links; recovering to Idle");
+                let mut s = server_arc.lock().unwrap();
+                if *s == MachineState::Connected {
+                    *s = MachineState::Idle;
+                }
+            } else if let Some(enc_desc) = conns.iter().find(|d| d.encrypted()) {
+                println!(
+                    "Recovered encrypted connection: {:?}",
+                    enc_desc.id_address()
+                );
+                auth_ready.store(true, Ordering::Release);
+                is_auth_ready = true;
+                let _ = server.update_conn_params(enc_desc.conn_handle(), 12, 12, 30, 400);
+            } else if let Some(ct) = connect_time {
+                let elapsed = now.duration_since(ct);
+                if !security_initiated && elapsed >= config::SECURITY_INITIATE_DELAY {
+                    security_initiated = true;
+                    for desc in &conns {
+                        let rc =
+                            unsafe { esp_idf_sys::ble_gap_security_initiate(desc.conn_handle()) };
+                        if rc != 0 && rc != esp_idf_sys::BLE_HS_EALREADY as i32 {
+                            println!("ble_gap_security_initiate failed: rc={}", rc);
+                        }
+                    }
+                } else if !auth_disconnect_sent && elapsed >= config::AUTH_TIMEOUT {
+                    auth_disconnect_sent = true;
+                    println!(
+                        "BLE securing timeout ({:?}); disconnecting unencrypted peer",
+                        elapsed
+                    );
+                    for desc in &conns {
+                        let _ = server.disconnect(desc.conn_handle());
+                    }
+                }
+            }
+        }
+
+        // Keep CPU at max freq and disable light sleep during the brief securing handshake.
+        if let Some(lock) = &mut sec_pm_lock {
+            lock.set_held(state == MachineState::Connected && !is_auth_ready);
+        }
+
         // Update Display
         let is_pairing_blink = state == MachineState::Pairing
             && (now.duration_since(blink_timer).as_millis() % 1000 < 500);
         let is_reconnecting = wakeup_key_to_send.is_some();
-        let is_auth_ready = auth_ready.load(Ordering::Acquire);
         let current_display_state = (
             state,
             k1_p,
@@ -1114,14 +1262,22 @@ fn main() -> Result<()> {
                 );
             }
             if state == MachineState::Connected
-                && wakeup_key_to_send.is_some()
                 && let Some(ct) = connect_time
             {
                 let elapsed = now.duration_since(ct);
-                if is_auth_ready && elapsed < config::WAKEUP_REPLAY_AUTH_DELAY {
-                    push_deadline(config::WAKEUP_REPLAY_AUTH_DELAY.saturating_sub(elapsed));
-                } else {
-                    push_deadline(config::WAKEUP_REPLAY_TIMEOUT.saturating_sub(elapsed));
+                if !is_auth_ready {
+                    if !security_initiated {
+                        push_deadline(config::SECURITY_INITIATE_DELAY.saturating_sub(elapsed));
+                    } else if !auth_disconnect_sent {
+                        push_deadline(config::AUTH_TIMEOUT.saturating_sub(elapsed));
+                    }
+                }
+                if wakeup_key_to_send.is_some() {
+                    if is_auth_ready && elapsed < config::WAKEUP_REPLAY_AUTH_DELAY {
+                        push_deadline(config::WAKEUP_REPLAY_AUTH_DELAY.saturating_sub(elapsed));
+                    } else {
+                        push_deadline(config::WAKEUP_REPLAY_TIMEOUT.saturating_sub(elapsed));
+                    }
                 }
             }
 
@@ -1141,7 +1297,10 @@ fn main() -> Result<()> {
             let still_idle = !key1.is_low()
                 && !key2.is_low()
                 && !key3.is_low()
-                && *server_arc.lock().unwrap() == state;
+                && *server_arc.lock().unwrap() == state
+                && auth_ready.load(Ordering::Acquire) == is_auth_ready
+                && conn_gen.load(Ordering::Acquire) == last_conn_gen
+                && disc_gen.load(Ordering::Acquire) == last_disc_gen;
             if still_idle {
                 let wait_ticks = next_deadline
                     .map(|d| TickType::from(d).ticks().max(1))
